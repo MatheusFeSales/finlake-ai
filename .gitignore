@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+
+# Environment variables
+.env
+
+# Data files
+data/
+
+# Testing
+.pytest_cache/
+
+# Code quality
+.ruff_cache/
+
+# macOS
+.DS_Store
