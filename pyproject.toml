@@ -7,7 +7,10 @@ authors = [
     { name = "Matheus Sales", email = "matheusfesales@gmail.com" }
 ]
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "requests>=2.34.2",
+    "urllib3>=2,<3",
+]
 
 [project.scripts]
 finlake-ai = "finlake_ai:main"
