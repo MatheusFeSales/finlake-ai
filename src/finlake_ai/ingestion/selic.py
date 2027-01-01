@@ -7,6 +7,7 @@ from datetime import date
 import requests
 
 from finlake_ai.ingestion.bcb import build_session, fetch_sgs_series
+from finlake_ai.storage.bronze import write_sgs_batch
 
 
 SELIC_TARGET_SERIES_ID = 432
@@ -41,7 +42,7 @@ def fetch_selic_batch(
 
 
 def run(start: date, end: date) -> int:
-    """Extract and validate SELIC records in yearly batches."""
+    """Extract, validate and persist SELIC records in yearly batches."""
 
     if start.year < START_YEAR:
         raise ValueError(
@@ -74,10 +75,22 @@ def run(start: date, end: date) -> int:
                 batch_end,
             )
 
+            path = write_sgs_batch(
+                records=records,
+                series_id=SELIC_TARGET_SERIES_ID,
+                start=batch_start,
+                end=batch_end,
+            )
+
+            logger.info(
+                "Bronze batch available at %s",
+                path,
+            )
+
             count_records += len(records)
 
             logger.info(
-                "Records extracted and validated: %d",
+                "Records processed: %d",
                 len(records),
             )
 
