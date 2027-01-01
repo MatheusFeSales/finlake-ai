@@ -8,9 +8,9 @@
 
 FinLake AI is a financial data platform under development for analysts and engineers researching Brazilian markets. Its goal is to connect economic indicators, investment fund disclosures and market prices in a single historical record. SQL queries, dashboards, APIs and an AI research assistant will share the same metric definitions and source history.
 
-[Architecture](#architecture) · [Data sources](#data-sources) · [Research assistant](#research-assistant) · [Quick start](#quick-start) · [Roadmap](#roadmap)
+[Architecture](#architecture) · [Data sources](#data-sources) · [Research assistant](#research-assistant) · [Quick start](#quick-start) · [Reconciliation](#reconciliation) · [Tests](#tests) · [Roadmap](#roadmap)
 
-> **Available today** · The Python CLI extracts the Central Bank of Brazil’s daily Selic target, validates each batch in memory and logs the counts. A historical run covered **9,862 calendar days** in **27 yearly batches** from 2000 through 2026. Persistent storage is next.
+> **Available today** · The Python CLI retrieves the daily Selic target from the Central Bank of Brazil, validates calendar coverage and stores JSON batches on disk. The 2000–2026 backfill covered **9,862 distinct dates**. A separate January 2024 batch matched the annual data on all 31 overlapping days.
 
 ## From policy rates to fund flows
 
@@ -33,8 +33,8 @@ The **Medallion architecture** separates what the source published, how each obs
 flowchart TD
     BCB["BCB · Selic target"] --> ING["Python ingestion checks"]
     SRC["Additional financial sources"] -.-> ING
-    ING --> CLI["CLI · validation report"]
-    ING -.-> B["Bronze · raw batches"]
+    ING --> B["Bronze · JSON batches"]
+    B --> REC["Batch reconciliation"]
     B -.-> S["Silver · typed observations"]
     S -.-> G["Gold · analytical tables"]
     G -.-> SQL["SQL and dashboards"]
@@ -47,18 +47,18 @@ flowchart TD
     classDef bronze fill:#FAEBDD,stroke:#B5743B,color:#652D10
     classDef silver fill:#EDF1F5,stroke:#8699AE,color:#213449
     classDef gold fill:#FFF4CF,stroke:#C39723,color:#573B00
-    class BCB,ING,CLI live
+    class BCB,ING,REC live
     class SRC,SQL,API,DOC,AI planned
     class B bronze
     class S silver
     class G gold
 ```
 
-| Planned layer | What it stores | Design requirement |
+| Layer | Data | Processing rules |
 | --- | --- | --- |
-| **Bronze** | Original payloads (JSON for SGS), request window, retrieval time and batch ID | A partial backfill preserves earlier history. Identical retries do not create duplicate batches. |
-| **Silver** | Typed Parquet records with source identifiers, dates, units and revision metadata | Each observation can be traced to its source. Validation follows the calendar and frequency of each dataset. |
-| **Gold** | Monthly indicators and fund flows, with one row per indicator or fund per month | SQL, APIs and dashboards share the same aggregation rules and metric definitions. |
+| **Bronze** · implemented | Original SGS records, series ID, request window, storage time in UTC and batch ID | Each interval has its own file. An identical replay keeps the original. Conflicting data for the same interval raises an error. |
+| **Silver** · planned | Typed Parquet records with source identifiers, dates, units and revision metadata | Each observation can be traced to its source. Validation follows the calendar and frequency of each dataset. |
+| **Gold** · planned | Monthly indicators and fund flows, with one row per indicator or fund per month | SQL, APIs and dashboards share the same aggregation rules and metric definitions. |
 
 ### Point-in-time analysis
 
@@ -100,13 +100,57 @@ The 2024 run includes February 29. The log below omits timestamps and prefixes.
 ```text
 Starting SELIC ingestion pipeline.
 Extracting records from 2024-01-01 to 2024-12-31
-Records extracted and validated: 366
+Bronze batch available at data/bronze/bcb/sgs/series_id=432/year=2024/2024-01-01_2024-12-31.json
+Records processed: 366
 Pipeline completed successfully. Total records: 366
 ```
 
 Both endpoints are inclusive. The CLI defaults to `2000-01-01` through today in the local time zone. Specify a completed period for repeatable results. A pending observation for today can cause the coverage check to fail.
 
-### Calculate a rate change in Python
+### Bronze storage
+
+Run the CLI from the repository root. The [Bronze writer](src/finlake_ai/storage/bronze.py) partitions by series and year. Each filename identifies the exact interval, so a partial request cannot overwrite an annual batch.
+
+The writer stages a complete JSON file in the destination directory and publishes it with a hard link. This requires a local filesystem with hard-link support. On an identical replay, the writer keeps the existing file and its original `stored_at_utc` timestamp. If the same interval returns different records, it preserves the original file and raises a conflict for review.
+
+The [Git ignore rules](.gitignore) exclude generated data under `data/`. A fresh clone can recreate the example by running the commands below.
+
+## Reconciliation
+
+The [reconciliation script](scripts/reconcile_selic.py) checks a specific set of batches. It expects 27 full calendar years from 2000 through 2026 and a separate January 2024 extract. Run both loads before the check.
+
+```bash
+uv run python -m finlake_ai.ingestion.selic --start 2024-01-01 --end 2024-01-31
+uv run python -m finlake_ai.ingestion.selic --start 2000-01-01 --end 2026-12-31
+uv run python scripts/reconcile_selic.py
+```
+
+The reference run produced the following results.
+
+```text
+Raw records: 9893
+Unique dates: 9862
+Overlapping records: 31
+Conflicting dates: []
+Reconciliation completed successfully.
+```
+
+**Why 9,893 rows for 9,862 dates?** The January batch and the annual 2024 batch cover the same 31 days. Bronze preserves both windows. The script verifies that each overlapping date has the same numeric value in both files. It checks these 28 batches only. Additional files are outside its scope.
+
+## Tests
+
+```bash
+uv run python -m unittest discover -s tests -v
+```
+
+Five tests run offline using Python’s standard library.
+
+| Suite | What it checks |
+| --- | --- |
+| [Bronze storage](tests/test_bronze.py) | Partition paths and byte-for-byte preservation on an identical replay |
+| [Selic ingestion](tests/test_selic.py) | One fetch and write for a single day, correct year boundaries, and rejection of incomplete batches before storage |
+
+## Calculate a rate change in Python
 
 **How much did the Selic target change in 2024?** Run `uv run python` from the repository root and enter the following code.
 
@@ -139,7 +183,7 @@ The [BCB client](src/finlake_ai/ingestion/bcb.py) reuses a Requests session, set
 
 The [Selic pipeline](src/finlake_ai/ingestion/selic.py) splits the requested range at year boundaries. A batch passes only if dates are strictly increasing, within bounds and cover all `(end - start).days + 1` calendar days. Values must parse as finite numbers. A repeated rate is valid. A repeated date is an error.
 
-**Manual checks** at [commit `43bf762`](https://github.com/MatheusFeSales/finlake-ai/commit/43bf762)
+**Original extraction checks** at [commit `43bf762`](https://github.com/MatheusFeSales/finlake-ai/commit/43bf762), before Bronze storage was added
 
 | Case | Inclusive interval | Observed result |
 | --- | --- | --- |
@@ -151,7 +195,6 @@ The [Selic pipeline](src/finlake_ai/ingestion/selic.py) splits the requested ran
 
 ```bash
 uv run python -m finlake_ai.ingestion.selic --help
-uv run python -m finlake_ai.ingestion.selic --start 2000-01-01 --end 2026-12-31
 ```
 
 </details>
@@ -161,10 +204,11 @@ uv run python -m finlake_ai.ingestion.selic --start 2000-01-01 --end 2026-12-31
 | Milestone | Deliverable | Acceptance check |
 | --- | --- | --- |
 | **01 · Implemented** | Selic extraction and validation | A four-day query spanning two years yields two valid batches and a total count of four. |
-| **02 · Next** | Bronze storage and automated regression tests | Replaying January preserves February through December and introduces no duplicates. |
-| **03 · Planned** | Silver datasets and additional connectors | Each typed row resolves to a raw batch. Different publication calendars pass separate checks. |
-| **04 · Planned** | Gold models, orchestration and serving | A scheduled rebuild from the same inputs produces identical monthly metrics in SQL, the API and a dashboard. |
-| **05 · Planned** | Research assistant and evaluation | Numeric answers match reference queries. Document claims cite the relevant publication. |
+| **02 · Implemented** | Local Bronze storage, reconciliation and five offline tests | Replaying an identical batch preserves its bytes. Separate monthly and annual batches agree on all overlapping days. |
+| **03 · Next** | Continuous integration with GitHub Actions | Each pull request runs the offline test suite. |
+| **04 · Planned** | Silver datasets in Parquet with DuckDB | The reference data yields one row per series and date. Conflicting observations are flagged for review. |
+| **05 · Planned** | Gold models, orchestration and serving | A scheduled rebuild from the same inputs produces identical monthly metrics in SQL, the API and a dashboard. |
+| **06 · Planned** | Research assistant and evaluation | Numeric answers match reference queries. Document claims cite the relevant publication. |
 
 ### Technology choices
 
@@ -173,7 +217,7 @@ The current runtime uses **Python, Requests and urllib3**. [uv.lock](uv.lock) pi
 | Area | Proposed tools and responsibilities |
 | --- | --- |
 | Development and scheduling | Docker for reproducible services, Apache Airflow for scheduled runs and backfills |
-| Storage and transformation | Parquet for typed datasets, PostgreSQL for serving, dbt for SQL models and tests |
+| Storage and transformation | DuckDB for local queries, Parquet for typed datasets, PostgreSQL for serving, dbt for SQL models and tests |
 | Cloud and distributed processing | Amazon S3 for object storage, PySpark on Databricks if workloads outgrow local processing |
 | Applications and AI | FastAPI for data access, Ollama for local inference, LangGraph for coordinating research tools |
 
